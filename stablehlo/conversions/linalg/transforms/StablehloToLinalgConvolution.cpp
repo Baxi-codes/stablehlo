@@ -192,6 +192,55 @@ bool hasCanonicalDimensionNumbers(
   return true;
 }
 
+/// Returns true if `dimensionNumbers` follows NCHW/OIHW-style layout:
+/// * Input: (batch, input_feature, spatial_dims...)
+/// * Filter: (output_feature, input_feature, spatial_dims...)
+/// * Output: (batch, output_feature, spatial_dims...)
+bool hasCanonicalNchwDimensionNumbers(
+    mlir::stablehlo::ConvDimensionNumbersAttr dimensionNumbers) {
+  const int64_t inputSpatialRank =
+      dimensionNumbers.getInputSpatialDimensions().size();
+  if (dimensionNumbers.getInputBatchDimension() != 0 ||
+      dimensionNumbers.getInputFeatureDimension() != 1) {
+    return false;
+  }
+
+  const int64_t kernelSpatialRank =
+      dimensionNumbers.getKernelSpatialDimensions().size();
+  if (dimensionNumbers.getKernelOutputFeatureDimension() != 0 ||
+      dimensionNumbers.getKernelInputFeatureDimension() != 1) {
+    return false;
+  }
+
+  const int64_t outputSpatialRank =
+      dimensionNumbers.getOutputSpatialDimensions().size();
+  if (dimensionNumbers.getOutputBatchDimension() != 0 ||
+      dimensionNumbers.getOutputFeatureDimension() != 1) {
+    return false;
+  }
+
+  if (inputSpatialRank != outputSpatialRank ||
+      inputSpatialRank != kernelSpatialRank) {
+    return false;
+  }
+
+  // Spatial dims should be 2, 3, ... in order on all three.
+  const int64_t* inputSpatialDim =
+      dimensionNumbers.getInputSpatialDimensions().data();
+  const int64_t* kernelSpatialDim =
+      dimensionNumbers.getKernelSpatialDimensions().data();
+  const int64_t* outputSpatialDim =
+      dimensionNumbers.getOutputSpatialDimensions().data();
+  for (int64_t i = 0; i < inputSpatialRank; ++i) {
+    const int64_t dim = i + 2;
+    if ((*inputSpatialDim++) != dim || (*outputSpatialDim++) != dim ||
+        (*kernelSpatialDim++) != dim) {
+      return false;
+    }
+  }
+  return true;
+}
+
 /// Converts stablehlo.conv operation to linalg named op. This only covers
 /// normal convolution cases. The op must have canonical dimension numbers.
 /// Depthwise convolution and pointwise convolution are not handled in the
@@ -298,6 +347,179 @@ struct NormalConvolutionOpConversion final
       }
     }
     rewriter.replaceOp(op, res.getOperation()->getResults());
+    return success();
+  }
+};
+
+/// Converts stablehlo.conv operation to linalg named op. This only covers
+/// nchw/oihw-style convolution cases. The op must have canonical dimension
+/// numbers.
+struct NormalConvolutionOpNchwConversion final
+    : OpConversionPattern<mlir::stablehlo::ConvolutionOp> {
+  using OpConversionPattern::OpConversionPattern;
+
+  LogicalResult matchAndRewrite(
+      mlir::stablehlo::ConvolutionOp op, OpAdaptor adaptor,
+      ConversionPatternRewriter& rewriter) const override {
+    if (!hasCanonicalNchwDimensionNumbers(op.getDimensionNumbers()))
+      return failure();
+    if (op.getFeatureGroupCount() != 1u) return failure();
+    if (op.getBatchGroupCount() != 1u) return failure();
+
+    Location loc = op.getLoc();
+    Value input = adaptor.getLhs();
+    Value filter = adaptor.getRhs();
+    filter = applyConvolutionReversal(loc, rewriter, op, filter);
+    auto resultType = dyn_cast_or_null<ShapedType>(
+        getTypeConverter()->convertType(op.getType()));
+    if (!resultType)
+      return rewriter.notifyMatchFailure(op, "type conversion failed");
+
+    int64_t rank = resultType.getRank();
+    if (rank != 4)
+      return rewriter.notifyMatchFailure(op, "only 2D NCHW conv supported");
+
+    if (llvm::is_contained(resultType.getShape(), 0)) {
+      rewriter.replaceOpWithNewOp<tensor::EmptyOp>(op, resultType.getShape(),
+                                                   resultType.getElementType());
+      return success();
+    }
+
+    // NCHW spatial dims are static for named-op lowering; batch/feature
+    // dynamism handled same way as the NHWC path but at different indices.
+    SmallVector<Value, 8> dynSizes;
+    if (resultType.isDynamicDim(0))
+      dynSizes.push_back(tensor::DimOp::create(rewriter, loc, input, 0));
+    if (resultType.isDynamicDim(1))
+      dynSizes.push_back(tensor::DimOp::create(rewriter, loc, filter, 0));
+    for (int64_t i = 2; i < rank; ++i) {
+      if (resultType.isDynamicDim(i))
+        return rewriter.notifyMatchFailure(
+            op, "expected output spatial dims to be static shapes");
+    }
+
+    Value emptyTensor =
+        tensor::EmptyOp::create(rewriter, loc, resultType.getShape(),
+                                resultType.getElementType(), dynSizes);
+    Value zeroTensor = fillTensorWithZeros(rewriter, loc, emptyTensor);
+
+    auto s = op.getWindowStrides();
+    Attribute strides =
+        s ? rewriter.getI64TensorAttr(*s)
+          : rewriter.getI64TensorAttr(SmallVector<int64_t>(rank - 2, 1));
+    auto d = op.getRhsDilation();
+    Attribute dilations =
+        d ? rewriter.getI64TensorAttr(*d)
+          : rewriter.getI64TensorAttr(SmallVector<int64_t>(rank - 2, 1));
+
+    llvm::SmallVector<int64_t> spatialDimMapping(rank - 2);
+    std::iota(spatialDimMapping.begin(), spatialDimMapping.end(), 2);
+    input = applyConvolutionPadding(loc, input, op.getPaddingAttr(),
+                                    op.getLhsDilation(), spatialDimMapping,
+                                    rewriter);
+
+    auto res = linalg::Conv2DNchwFchwOp::create(
+        rewriter, loc, resultType, ValueRange{input, filter},
+        ValueRange{zeroTensor}, strides, dilations,
+        linalg::getPrunedAttributeList(op));
+
+    rewriter.replaceOp(op, res.getOperation()->getResults());
+    return success();
+  }
+};
+
+/// Converts stablehlo.conv operation to linalg named op. This only covers
+/// grouped convolution cases nchw. The op must have canonical dimension
+/// numbers.
+struct GroupedConvolutionOpNchwConversion final
+    : OpConversionPattern<mlir::stablehlo::ConvolutionOp> {
+  using OpConversionPattern::OpConversionPattern;
+
+  LogicalResult matchAndRewrite(
+      mlir::stablehlo::ConvolutionOp op, OpAdaptor adaptor,
+      ConversionPatternRewriter& rewriter) const override {
+    if (!hasCanonicalNchwDimensionNumbers(op.getDimensionNumbers()))
+      return failure();
+    // batch groups have no NGCHW-style named op; leave to general path.
+    if (op.getBatchGroupCount() != 1u) return failure();
+    int64_t groups = static_cast<int64_t>(op.getFeatureGroupCount());
+    if (groups <= 1) return failure();  // ungrouped case handled elsewhere
+
+    Location loc = op.getLoc();
+    Value input = adaptor.getLhs();
+    Value filter = adaptor.getRhs();
+    filter = applyConvolutionReversal(loc, rewriter, op, filter);
+
+    auto resultType = dyn_cast_or_null<ShapedType>(
+        getTypeConverter()->convertType(op.getType()));
+    if (!resultType)
+      return rewriter.notifyMatchFailure(op, "type conversion failed");
+    int64_t rank = resultType.getRank();
+    if (rank != 4)
+      return rewriter.notifyMatchFailure(op, "only 2D NCHW grouped conv");
+    if (!resultType.hasStaticShape())
+      return rewriter.notifyMatchFailure(op, "expected static output shape");
+
+    // Pad/dilate input the same way as the ungrouped NCHW path.
+    llvm::SmallVector<int64_t> spatialDimMapping(rank - 2);
+    std::iota(spatialDimMapping.begin(), spatialDimMapping.end(), 2);
+    input = applyConvolutionPadding(loc, input, op.getPaddingAttr(),
+                                    op.getLhsDilation(), spatialDimMapping,
+                                    rewriter);
+
+    // Input: (N, C, H, W) -> (N, G, C/G, H, W)
+    auto inType = cast<ShapedType>(input.getType());
+    int64_t n = inType.getDimSize(0), c = inType.getDimSize(1);
+    int64_t h = inType.getDimSize(2), w = inType.getDimSize(3);
+    if (c % groups != 0)
+      return rewriter.notifyMatchFailure(op,
+                                         "channels not divisible by groups");
+    auto ngchwType = RankedTensorType::get({n, groups, c / groups, h, w},
+                                           inType.getElementType());
+    Value ngchwInput =
+        mlir::stablehlo::ReshapeOp::create(rewriter, loc, ngchwType, input);
+
+    // Filter: (O, I, H, W) -> (G, F, I, H, W), O = G * F
+    auto filterType = cast<ShapedType>(filter.getType());
+    int64_t o = filterType.getDimSize(0), i = filterType.getDimSize(1);
+    int64_t fh = filterType.getDimSize(2), fw = filterType.getDimSize(3);
+    if (o % groups != 0)
+      return rewriter.notifyMatchFailure(
+          op, "out channels not divisible by groups");
+    auto gfchwType = RankedTensorType::get({groups, o / groups, i, fh, fw},
+                                           filterType.getElementType());
+    Value gfchwFilter =
+        mlir::stablehlo::ReshapeOp::create(rewriter, loc, gfchwType, filter);
+
+    // Output init: (N, G, F, Ho, Wo)
+    int64_t f = o / groups;
+    SmallVector<int64_t> ngchwOutShape{n, groups, f, resultType.getDimSize(2),
+                                       resultType.getDimSize(3)};
+    Value emptyTensor = tensor::EmptyOp::create(rewriter, loc, ngchwOutShape,
+                                                resultType.getElementType());
+    Value zeroTensor = fillTensorWithZeros(rewriter, loc, emptyTensor);
+
+    auto s = op.getWindowStrides();
+    Attribute strides =
+        s ? rewriter.getI64TensorAttr(*s)
+          : rewriter.getI64TensorAttr(SmallVector<int64_t>(rank - 2, 1));
+    auto d = op.getRhsDilation();
+    Attribute dilations =
+        d ? rewriter.getI64TensorAttr(*d)
+          : rewriter.getI64TensorAttr(SmallVector<int64_t>(rank - 2, 1));
+
+    auto ngchwResultType =
+        RankedTensorType::get(ngchwOutShape, resultType.getElementType());
+    Value conv =
+        linalg::Conv2DNgchwGfchwOp::create(
+            rewriter, loc, ngchwResultType, ValueRange{ngchwInput, gfchwFilter},
+            ValueRange{zeroTensor}, strides, dilations,
+            linalg::getPrunedAttributeList(op))
+            .getResult(0);
+
+    // (N, G, F, Ho, Wo) -> (N, O, Ho, Wo)
+    rewriter.replaceOpWithNewOp<mlir::stablehlo::ReshapeOp>(op, resultType,
+                                                            conv);
     return success();
   }
 };
@@ -830,9 +1052,10 @@ void populateStablehloConvolutionToLinalgConversionPatterns(
     RewritePatternSet* patterns) {
   // Ensure specialized patterns are higher priority than their generic
   // versions.
-  patterns
-      ->add<NormalConvolutionOpConversion, DepthwiseConvolutionOpConversion>(
-          typeConverter, context, PatternBenefit(2));
+  patterns->add<
+      NormalConvolutionOpConversion, NormalConvolutionOpNchwConversion,
+      GroupedConvolutionOpNchwConversion, DepthwiseConvolutionOpConversion>(
+      typeConverter, context, PatternBenefit(2));
 
   patterns->add<ConvolutionOpGeneralConversion>(typeConverter, context);
 }
